@@ -1,111 +1,190 @@
 # go-uefi-slim
 
-UEFI for Go programs on Linux, with the standard library and `golang.org/x/sys`
-alone: EFI variables through efivarfs, Secure Boot's signature databases,
-signed variable updates and Authenticode. What it writes is what sbctl,
-sbsigntools and efitools write, so either can take over a machine the other
-set up.
+A Go library for programs on Linux that work with the machine's UEFI
+firmware (the successor of the BIOS): reading and writing EFI variables,
+managing Secure Boot's keys and signature databases, signing boot loaders,
+and inspecting unified kernel images. It uses the standard library and
+`golang.org/x/sys` alone. What it writes is what sbctl, sbsigntools and
+efitools write, so either can take over a machine the other set up.
 
-Used by aSSH (`persist`: its CA in an EFI variable) and kira (its own
-variables, Secure Boot). Part of the tpm2-trust workspace; owned by neither
-project.
+It is for Go developers who need to set up or check Secure Boot, keep data
+in the firmware, or predict a boot's measurements - without shelling out to
+those tools and without a large dependency tree.
 
 Written on its own, not derived from
 [foxboron/go-uefi](https://github.com/Foxboron/go-uefi), which covers more
 (boot entries, timestamps) with more dependencies; "slim" is the difference.
 
-## efivar
+## How it fits
 
-```go
-s := efivar.Store{}                       // efivarfs at /sys/firmware/efi/efivars
-attrs, data, err := s.Read("SecureBoot", efivar.GlobalVariable)
-err = s.Write("Name", guid, efivar.NonVolatile|efivar.BootServiceAccess|efivar.RuntimeAccess, data)
-err = s.Remove("Name", guid)              // os.ErrNotExist when there is none
-on, err := s.ReadBool("SetupMode", efivar.GlobalVariable)
+go-uefi-slim is one part of [tpm2-trust](https://github.com/tpm2-trust) and
+owned by none of its projects. [aSSH](https://github.com/tpm2-trust/assh)
+keeps its SSH CA in an EFI variable through it (`persist`) and checks PCR
+signatures with `uki`; [kira](https://github.com/tpm2-trust/kira) and
+[kira-vault](https://github.com/tpm2-trust/kira-vault) use it for their own
+variables and for Secure Boot. It knows nothing of them: they pass their own
+names, GUIDs and paths.
+
+## Packages
+
+| Package | What it does |
+|---|---|
+| `efivar` | EFI variables through efivarfs (`/sys/firmware/efi/efivars`): read, write, remove, list; Secure Boot's state as the firmware reports it |
+| `sigdb` | Secure Boot's signature databases (PK, KEK, db, dbx): EFI_SIGNATURE_LISTs read and built |
+| `authvar` | signed (authenticated) updates of those variables, as the firmware demands them outside Setup Mode |
+| `authenticode` | signing and verifying boot loaders and kernel images (PE files) the way the firmware checks them |
+| `mscerts` | Microsoft's KEK and db certificates, for machines that must still boot Microsoft-signed code |
+| `uki` | unified kernel images (UKI: kernel, initrd and command line in one signed EFI file): sections, the value of PCR 11 they produce, systemd's `.pcrsig` signatures |
+
+A PCR (Platform Configuration Register) is a register of the TPM, the
+machine's security chip, that the boot extends with a digest of each thing
+it loads; PCR 11 holds what systemd's UKI stub measured. Nothing here talks
+to a TPM: the module computes the values, the caller uses them.
+
+Status: used by the projects above. Its output is checked against sbctl's,
+sbsigntools' and efitools', and it was tried on firmware (OVMF with Secure
+Boot) booting Arch and Debian - see [docs/TESTING.md](docs/TESTING.md).
+There are no releases or tags yet, and no backwards compatibility: one API,
+the current.
+
+## Requirements and install
+
+- Go 1.26 or later, Linux.
+- For `efivar` on a real machine: a UEFI boot with efivarfs mounted; writing
+  needs root.
+
+```
+go get github.com/tpm2-trust/go-uefi-slim
 ```
 
-- **One write, whole.** efivarfs replaces a variable with each write and takes
-  it whole or not at all; the file is opened with `O_TRUNC` (efivarfs ignores
-  it; a directory standing in for efivarfs needs it), `O_APPEND` with
-  `AppendWrite`. An empty write is refused (`ErrEmpty`): efivarfs takes it as
-  a removal.
-- **The immutable mark.** efivarfs marks most variables immutable against an
-  accidental `rm`. A write or a removal lifts the mark and puts it back
-  afterwards, also when it failed. Looking at a variable never creates it.
-- **`Store{Dir: ...}`** stands a directory in for efivarfs: tests, a chroot.
+## Quick start
 
-## sigdb, authvar, authenticode, mscerts: Secure Boot
+Read Secure Boot's state and a variable (`efivar`):
 
 ```go
-db := sigdb.Database{sigdb.X509(owner, cert)}           // EFI_SIGNATURE_LISTs
-data, _ := db.Bytes()
-upd, _ := authvar.Sign(authvar.DB, authvar.Attributes, data, kekKey, kekCert, time.Now())
-err = efivar.Store{}.Write("db", efivar.ImageSecurityDatabase, authvar.Attributes, upd)
-signed, _ := authenticode.Sign(img, dbKey, dbCert)       // a boot loader, a UKI
-err = authenticode.Verify(signed, dbCert)
-kek, _ := mscerts.KEK()                                  // Microsoft's, as sbctl --microsoft
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/tpm2-trust/go-uefi-slim/efivar"
+)
+
+func main() {
+	s := efivar.Store{} // efivarfs at /sys/firmware/efi/efivars
+
+	st := s.SecureBootState()
+	fmt.Printf("Secure Boot on: %v, Setup Mode: %v\n", st.Enabled, st.SetupMode)
+
+	attrs, data, err := s.Read("BootCurrent", efivar.GlobalVariable)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("BootCurrent: attributes %#x, %x\n", attrs, data)
+}
 ```
 
-- **sigdb**: EFI_SIGNATURE_LIST read and built, every type of the UEFI
-  specification (X.509; SHA-1/224/256/384/512 and SM3 digests; RSA-2048 keys
-  and signatures; X.509 To-Be-Signed digests with their revocation time;
-  external management), each held to its size and to no header; a type the
-  specification does not define is kept as it is. The lists are byte for
-  byte what efitools' `cert-to-efi-sig-list` makes; Microsoft's published dbx
-  updates read and write back unchanged. SM3 digests are given, not computed
-  (Go's standard library has no SM3).
-- **authvar**: EFI_VARIABLE_AUTHENTICATION_2 - a PKCS#7 SignedData (no
-  ContentInfo, detached, with signed attributes, as sbctl) over the variable's
-  name, GUID, attributes, timestamp and data. Verifies updates with or without
-  signed attributes (efitools' `sign-efi-sig-list` has none).
-- **authenticode**: the image hash as the firmware computes it (edk2), the
-  signature appended as an 8-byte aligned WIN_CERTIFICATE, the checksum set;
-  `sbverify` accepts what it signs, and it verifies what `sbsign` signs.
-- **mscerts**: Microsoft's KEK and db certificates (2011, 2023), downloaded
-  from Microsoft, identical to sbctl's copy, pinned by SHA-256 in the test.
-
-Keys sign through `crypto.Signer`: a key file, a YubiKey, the TPM. UEFI
-signatures are RSA.
-
-## uki: unified kernel images
+Enrol a certificate into db and sign a boot loader with it (`sigdb`,
+`authvar`, `authenticode`). Keys are any `crypto.Signer` - a key file, a
+YubiKey, the TPM; UEFI signatures are RSA:
 
 ```go
-i, _ := uki.Open(path)
-v, _ := i.PCR11(crypto.SHA256, []string{"enter-initrd"})   // what the stub and the phases extend
-ms, _ := i.Measurements(crypto.SHA256)                     // each digest, by section
-sigs, _ := i.PCRSignatures()                               // .pcrsig, systemd-measure sign's JSON
-sig := sigs.Find("sha256", []int{11}, pol, verify)         // the caller's check of the signature
-file := uki.ImageLoadPath(event.Data)                      // PCR 4: which file an image load event names
+import (
+	"crypto"
+	"crypto/x509"
+	"os"
+	"time"
+
+	"github.com/tpm2-trust/go-uefi-slim/authenticode"
+	"github.com/tpm2-trust/go-uefi-slim/authvar"
+	"github.com/tpm2-trust/go-uefi-slim/efivar"
+	"github.com/tpm2-trust/go-uefi-slim/sigdb"
+)
+
+func enrolAndSign(owner efivar.GUID, dbCert, kekCert *x509.Certificate,
+	dbKey, kekKey crypto.Signer, loader string) error {
+	data, err := sigdb.Database{sigdb.X509(owner, dbCert)}.Bytes()
+	if err != nil {
+		return err
+	}
+	upd, err := authvar.Sign(authvar.DB, authvar.Attributes, data, kekKey, kekCert, time.Now())
+	if err != nil {
+		return err
+	}
+	if err := (efivar.Store{}).Write("db", efivar.ImageSecurityDatabase, authvar.Attributes, upd); err != nil {
+		return err
+	}
+
+	img, err := os.ReadFile(loader)
+	if err != nil {
+		return err
+	}
+	signed, err := authenticode.Sign(img, dbKey, dbCert)
+	if err != nil {
+		return err
+	}
+	if err := authenticode.Verify(signed, dbCert); err != nil {
+		return err
+	}
+	return os.WriteFile(loader+".signed", signed, 0o644)
+}
 ```
 
-The sections without their padding; PCR 11 equal to `systemd-measure calculate`
-in the test. Nothing here knows a TPM: a policy digest over a value, or a
-signature's check by a key, is the caller's.
+Compute the PCR 11 a UKI will produce (`uki`):
 
-## Tests
+```go
+package main
 
-`go test -count=1 ./...`. The immutable test needs `CAP_LINUX_IMMUTABLE` and
-is skipped without it; run the test binary as root on a machine (tmpfs has
-the bit since Linux 6.0). `go test -fuzz` for the parsers (signature lists,
-signed updates, PE images, systemd's PCR signatures, image load events). Checked once against sbsigntool and efitools
-(2026-10-30, Debian trixie): see the commit log.
+import (
+	"crypto"
+	"fmt"
+	"log"
+	"os"
 
-## On a machine's firmware
+	"github.com/tpm2-trust/go-uefi-slim/uki"
+)
 
-`internal/vmcheck` tries the module on firmware in Setup Mode (a test VM:
-enrolling PK ends Setup Mode for good). `vmcheck enrol /var/lib/sbctl
-FILE...` makes PK, KEK and db as sbctl lays them out (RSA-4096), signs the
-files, enrols db, KEK and PK with Microsoft's certificates; `vmcheck state`,
-`vmcheck verify`. Done on kira's local VMs (OVMF with Secure Boot,
-2026-10-30):
+func main() {
+	img, err := uki.Open(os.Args[1]) // e.g. /efi/EFI/Linux/arch-linux.efi
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer img.Close()
 
-- Arch (systemd-boot, a UKI, both signed here): boots with Secure Boot on;
-  `sbctl status` reads the keys as its own (owner GUID, vendor keys
-  microsoft), `sbctl verify` the files as signed; a UKI changed by one byte
-  is refused by the firmware ("Access denied").
-- Debian (shim, GRUB): boots with Secure Boot on through Microsoft's
-  certificates as enrolled here.
+	// PCR 11 as systemd-stub and the boot phase "enter-initrd" leave it.
+	v, err := img.PCR11(crypto.SHA256, []string{"enter-initrd"})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("PCR 11 (sha256) in the initrd: %x\n", v)
+}
+```
+
+## Security notes
+
+- **Writing Secure Boot's variables changes what the machine boots.**
+  Enrolling PK ends Setup Mode for good on that firmware; a wrong db or dbx
+  can keep the machine from booting. Try it on a test VM first.
+- efivarfs marks most variables immutable against an accidental `rm`; a
+  write or removal here lifts the mark and always puts it back, and looking
+  at a variable never creates it.
+- `SecureBootState` is the firmware's word, not a measurement: a verifier
+  establishes Secure Boot's state from PCR 7 and its events.
+
+## Documentation
+
+- [docs/PACKAGES.md](docs/PACKAGES.md) - each package in detail: what it
+  writes, which formats and types, how it matches sbctl and efitools.
+- [docs/TESTING.md](docs/TESTING.md) - the unit and fuzz tests, the
+  privileged test, and the check on a machine's firmware (`internal/vmcheck`).
+- `go doc github.com/tpm2-trust/go-uefi-slim/<package>` - the API reference.
+
+## Contributing and testing
+
+`go test -count=1 ./...`; the rules for changes are in
+[AGENTS.md](AGENTS.md), the tests in [docs/TESTING.md](docs/TESTING.md).
 
 ## Licence
 
-BSD 3-Clause.
+BSD 3-Clause, see [LICENSE](LICENSE).
